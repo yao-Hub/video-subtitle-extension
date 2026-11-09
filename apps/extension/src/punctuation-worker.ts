@@ -100,18 +100,21 @@ async function addPunctuation(text: string): Promise<string> {
   const tokenIds = Int32Array.from(
     words.map((word) => punctuationTokenIds!.get(word) ?? punctuationUnknownId)
   );
-  let output: Record<string, OrtTensor>;
-  try {
-    output = await punctuationSession.run({
+  const output = await punctuationSession.run({
       inputs: new ort.Tensor('int32', tokenIds, [1, tokenIds.length]),
       text_lengths: new ort.Tensor(
         'int32',
         Int32Array.from([tokenIds.length]),
         [1]
       )
-    });
-  } catch (error) {
+    }).then(
+      (result) => result,
+      (error) => {
     console.error('Punctuation inference failed; using raw ASR text', error);
+        return null;
+      }
+    );
+  if (!output) {
     return text;
   }
 
@@ -141,15 +144,16 @@ async function addPunctuation(text: string): Promise<string> {
 }
 
 async function initialize(): Promise<void> {
-  try {
-    await loadPunctuationModel();
-  } catch (error) {
+  await loadPunctuationModel().then(
+    () => undefined,
+    (error) => {
     console.error('Failed to initialize punctuation model', error);
     postEvent({
       type: 'punctuation.error',
       error: error instanceof Error ? error.message : '中文标点模型加载失败'
     });
-  }
+    }
+  );
   postEvent({ type: 'punctuation.ready' });
 }
 
@@ -173,28 +177,28 @@ let processing = false;
 
 async function processRequests(): Promise<void> {
   processing = true;
-  try {
-    while (pendingRequests.length) {
-      const request = pendingRequests.shift()!;
-      try {
-        if (request.type === 'punctuation.raw') {
+  while (pendingRequests.length) {
+    const request = pendingRequests.shift()!;
+    if (request.type === 'punctuation.raw') {
+      await punctuate(request.event).then(
+        (event) => {
           postEvent({
             type: 'punctuation.result',
-            event: await punctuate(request.event)
+            event
           });
-        } else {
-          postEvent({ type: 'punctuation.drained' });
-        }
-      } catch (error) {
+        },
+        (error) => {
         postEvent({
           type: 'punctuation.error',
           error: error instanceof Error ? error.message : '标点恢复失败'
         });
-      }
+        }
+      );
+    } else {
+      postEvent({ type: 'punctuation.drained' });
     }
-  } finally {
-    processing = false;
   }
+  processing = false;
 }
 
 function enqueue(request: PunctuationWorkerRequest): void {

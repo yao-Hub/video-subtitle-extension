@@ -86,6 +86,7 @@ type WorkerRequest =
       type: 'asr.speech-end';
       endUs: number;
     }
+  | { type: 'asr.flush' }
   | { type: 'asr.stop' }
   | { type: 'asr.seek' };
 
@@ -172,17 +173,17 @@ const workerModule: WorkerModule = {
 
 (self as typeof self & { Module: WorkerModule }).Module = workerModule;
 
-try {
+void Promise.resolve().then(() => {
   importScripts(
     new URL('sherpa-onnx-asr.js', runtimeBase).toString(),
     new URL('sherpa-onnx-wasm-main-asr.js', runtimeBase).toString()
   );
-} catch (error) {
+}).catch((error) => {
   postEvent({
     type: 'worker.error',
     error: error instanceof Error ? error.message : '识别运行时加载失败'
   });
-}
+});
 
 function decodeText(
   activeRecognizer: Recognizer,
@@ -205,7 +206,7 @@ function createRawCaption(
   endUs: number,
   result: { text: string; processingMs: number }
 ): RawAsrCaptionEvent {
-  return {
+  const event: RawAsrCaptionEvent = {
     type: 'asr.caption',
     kind,
     recognitionEpoch: segment.recognitionEpoch,
@@ -216,6 +217,8 @@ function createRawCaption(
     text: result.text,
     processingMs: result.processingMs
   };
+  console.log('[ASR 原始字幕]', event);
+  return event;
 }
 
 function startSegment(recognitionEpoch: number, startUs: number): void {
@@ -232,6 +235,11 @@ function startSegment(recognitionEpoch: number, startUs: number): void {
     lastPartialAtUs: startUs,
     lastText: ''
   };
+  console.log('[ASR 语音段开始]', {
+    segmentId: activeSegment.segmentId,
+    recognitionEpoch,
+    startUs
+  });
 }
 
 function finishSegment(endUs: number): void {
@@ -240,8 +248,19 @@ function finishSegment(endUs: number): void {
   }
   const segment = activeSegment;
   const result = decodeText(recognizer, segment.stream);
-  if (result.text) {
-    postEvent(createRawCaption(segment, 'final', endUs, result));
+  const finalText = result.text || segment.lastText;
+  if (finalText) {
+    postEvent(createRawCaption(segment, 'final', endUs, {
+      text: finalText,
+      processingMs: result.processingMs
+    }));
+  } else {
+    console.log('[ASR 终稿为空]', {
+      segmentId: segment.segmentId,
+      recognitionEpoch: segment.recognitionEpoch,
+      audioStartUs: segment.startedUs,
+      audioEndUs: Math.max(segment.startedUs, endUs)
+    });
   }
   segment.stream.free();
   activeSegment = null;
@@ -292,6 +311,12 @@ function handleWorkerRequest(request: WorkerRequest): void {
 
   if (request.type === 'asr.speech-end') {
     finishSegment(request.endUs);
+    return;
+  }
+
+  if (request.type === 'asr.flush') {
+    finishSegment(activeSegment?.lastVoiceUs ?? 0);
+    postEvent({ type: 'asr.flushed' });
     return;
   }
 

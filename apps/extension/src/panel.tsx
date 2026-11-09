@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  captionsShareOverlappingText,
-  normalizeCaptionText
+  normalizeCaptionText,
+  shouldMergeFinalCaption
 } from './caption-text';
 import {
   getNextRecognitionBoundary,
@@ -45,30 +45,6 @@ function formatTime(seconds: number): string {
   ].join(':');
 }
 
-function timeRangesOverlap(
-  startA: number,
-  endA: number,
-  startB: number,
-  endB: number
-): boolean {
-  return startA <= endB + 300 && startB <= endA + 300;
-}
-
-function shouldMergeFinalCaption(existing: CaptionRow, incoming: CaptionRow): boolean {
-  if (
-    existing.type !== 'caption.final'
-    || !timeRangesOverlap(
-      incoming.videoStartMs,
-      incoming.videoEndMs,
-      existing.videoStartMs,
-      existing.videoEndMs
-    )
-  ) {
-    return false;
-  }
-  return captionsShareOverlappingText(incoming.text, existing.text);
-}
-
 async function sendRequest<T>(request: ExtensionRequest): Promise<T> {
   const message: BackgroundRequestMessage = {
     target: 'background',
@@ -98,7 +74,6 @@ function Panel(): React.JSX.Element {
   });
   const [captions, setCaptions] = useState<CaptionRow[]>([]);
   const [latestProcessingMs, setLatestProcessingMs] = useState(0);
-  const [activeSessionId, setActiveSessionId] = useState('');
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
 
   const startedAtRef = useRef(0);
@@ -111,10 +86,12 @@ function Panel(): React.JSX.Element {
   const runningRef = useRef(false);
   const captionListRef = useRef<HTMLDivElement | null>(null);
   const autoScrollRef = useRef(true);
-  const lastSeekAtRef = useRef(0);
+  const jumpInProgressRef = useRef(false);
+  const audioClockMsRef = useRef(0);
   const lastDeliverySequenceRef = useRef(0);
   const lastVideoSequenceRef = useRef(0);
   const activeRecognitionEpochRef = useRef(0);
+  const activeSessionIdRef = useRef('');
   const lastVideoSyncRef = useRef<{
     videoId: string;
     currentTime: number;
@@ -136,15 +113,13 @@ function Panel(): React.JSX.Element {
   }
 
   function clearPartialCaptions(): void {
-    const finals = captionsRef.current.filter(
+    setCaptions((previous) => previous.filter(
       (caption) => caption.type === 'caption.final'
-    );
-    captionsRef.current = finals;
-    setCaptions(finals);
+    ));
   }
 
   function syncRecognitionGate(videoTimeMs: number): void {
-    if (!runningRef.current) {
+    if (!runningRef.current || jumpInProgressRef.current) {
       return;
     }
     const shouldRecognize = shouldRecognizeAtTime(
@@ -243,7 +218,7 @@ function Panel(): React.JSX.Element {
     if (timelineChanged) {
       timelineAnchorRef.current = {
         videoTimeMs: nextVideo.currentTime * 1000,
-        audioElapsedMs: now - startedAtRef.current,
+        audioElapsedMs: audioClockMsRef.current,
         playbackRate: nextVideo.playbackRate
       };
     }
@@ -333,6 +308,9 @@ function Panel(): React.JSX.Element {
       }
 
       if (message.type === 'video.state') {
+        if (jumpInProgressRef.current) {
+          return;
+        }
         if (tabIdRef.current && message.tabId !== tabIdRef.current) {
           return;
         }
@@ -351,20 +329,13 @@ function Panel(): React.JSX.Element {
         return;
       }
       const event: InferenceEvent = message.event;
-      if (
-        'sessionId' in event
-        && event.sessionId
-        && activeSessionId
-        && event.sessionId !== activeSessionId
-      ) {
-        return;
-      }
 
       if (event.type === 'session.started') {
         lastDeliverySequenceRef.current = 0;
         activeRecognitionEpochRef.current = 0;
+        activeSessionIdRef.current = event.sessionId;
         recognitionPausedRef.current = false;
-        setActiveSessionId(event.sessionId);
+        audioClockMsRef.current = 0;
         setStatus({
           type: 'active',
           text: `正在生成简体中文字幕 · ${event.modelId}`
@@ -372,8 +343,18 @@ function Panel(): React.JSX.Element {
         return;
       }
 
+      if (
+        'sessionId' in event
+        && event.sessionId
+        && activeSessionIdRef.current
+        && event.sessionId !== activeSessionIdRef.current
+      ) {
+        return;
+      }
+
       if (event.type === 'session.stopped') {
         runningRef.current = false;
+        activeSessionIdRef.current = '';
         recognitionPausedRef.current = false;
         activeRecognitionEpochRef.current = 0;
         if (tabIdRef.current) {
@@ -410,28 +391,61 @@ function Panel(): React.JSX.Element {
 
       if (event.type === 'recognition.epoch') {
         activeRecognitionEpochRef.current = event.epoch;
+        audioClockMsRef.current = 0;
+        const currentVideo = videoStateRef.current;
+        timelineAnchorRef.current = {
+          videoTimeMs: currentVideo.currentTime * 1000,
+          audioElapsedMs: 0,
+          playbackRate: currentVideo.playbackRate
+        };
+        lastVideoSyncRef.current = {
+          videoId: currentVideo.videoId,
+          currentTime: currentVideo.currentTime,
+          paused: currentVideo.paused,
+          playbackRate: currentVideo.playbackRate,
+          syncedAt: Date.now()
+        };
         clearPartialCaptions();
         return;
       }
 
       if (event.type === 'caption.preview') {
         if (event.recognitionEpoch !== activeRecognitionEpochRef.current) {
+          console.log('[Panel 丢弃字幕]', {
+            kind: 'preview',
+            reason: 'recognitionEpoch',
+            eventEpoch: event.recognitionEpoch,
+            activeEpoch: activeRecognitionEpochRef.current,
+            segmentId: event.parentSegmentId
+          });
           return;
         }
         if (
           event.deliverySequence !== undefined
           && event.deliverySequence <= lastDeliverySequenceRef.current
         ) {
+          console.log('[Panel 丢弃字幕]', {
+            kind: 'preview',
+            reason: 'deliverySequence',
+            eventSequence: event.deliverySequence,
+            lastSequence: lastDeliverySequenceRef.current,
+            segmentId: event.parentSegmentId
+          });
           return;
         }
         if (event.deliverySequence !== undefined) {
           lastDeliverySequenceRef.current = event.deliverySequence;
         }
-        if (Date.now() - lastSeekAtRef.current < 400) {
-          return;
+        const lastPart = event.parts.at(-1);
+        if (lastPart) {
+          audioClockMsRef.current = Math.max(
+            audioClockMsRef.current,
+            lastPart.audioEndUs / 1000
+          );
         }
         setLatestProcessingMs(event.processingMs);
         setStatus({ type: 'active', text: '实时字幕识别中' });
+        console.log('[Panel 接收预览]', event);
         setCaptions((previous) => {
           const next = previous.filter(
             (item) => (
@@ -465,22 +479,41 @@ function Panel(): React.JSX.Element {
       }
 
       if (event.recognitionEpoch !== activeRecognitionEpochRef.current) {
+        console.log('[Panel 丢弃字幕]', {
+          kind: 'final',
+          reason: 'recognitionEpoch',
+          eventEpoch: event.recognitionEpoch,
+          activeEpoch: activeRecognitionEpochRef.current,
+          segmentId: event.segmentId
+        });
         return;
       }
       if (
         event.deliverySequence !== undefined
         && event.deliverySequence <= lastDeliverySequenceRef.current
       ) {
+        console.log('[Panel 丢弃字幕]', {
+          kind: 'final',
+          reason: 'deliverySequence',
+          eventSequence: event.deliverySequence,
+          lastSequence: lastDeliverySequenceRef.current,
+          segmentId: event.segmentId
+        });
         return;
       }
       if (event.deliverySequence !== undefined) {
         lastDeliverySequenceRef.current = event.deliverySequence;
       }
+      audioClockMsRef.current = Math.max(
+        audioClockMsRef.current,
+        event.audioEndUs / 1000
+      );
       setLatestProcessingMs(event.processingMs);
       setStatus({
         type: 'active',
         text: '终稿字幕生成中'
       });
+      console.log('[Panel 接收终稿]', event);
 
       setCaptions((previous) => {
         const row: CaptionRow = {
@@ -527,7 +560,7 @@ function Panel(): React.JSX.Element {
 
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
-  }, [activeSessionId]);
+  }, []);
 
   useEffect(() => {
     if (!running || !tabId) {
@@ -610,8 +643,8 @@ function Panel(): React.JSX.Element {
     setLatestProcessingMs(0);
     autoScrollRef.current = true;
     setShowScrollToLatest(false);
-    setActiveSessionId('');
-    try {
+    activeSessionIdRef.current = '';
+    await (async () => {
       const context = await refreshContext();
       if (!context.video.hasVideo) {
         throw new Error('当前标签页未检测到视频');
@@ -624,23 +657,25 @@ function Panel(): React.JSX.Element {
 
       startedAtRef.current = state.startedAtEpochMs;
       runningRef.current = true;
+      recognitionPausedRef.current = false;
+      audioClockMsRef.current = 0;
       setRunning(true);
       updateOffset(context.video, true);
       setStatus({ type: 'active', text: '音频捕获已启动' });
-    } catch (error) {
+    })().catch((error) => {
       runningRef.current = false;
       setRunning(false);
       setStatus({
         type: 'error',
         text: error instanceof Error ? error.message : '字幕启动失败'
       });
-    }
+    });
   }
 
   async function stop(): Promise<void> {
     setStatus({ type: 'idle', text: '正在结束会话' });
-    try {
-      await sendRequest<SessionRuntimeState>({ type: 'panel.stop' });
+    await sendRequest<SessionRuntimeState>({ type: 'panel.stop' }).then(
+      () => {
       runningRef.current = false;
       startedAtRef.current = 0;
       recognitionPausedRef.current = false;
@@ -655,54 +690,64 @@ function Panel(): React.JSX.Element {
         });
       }
       setRunning(false);
-      setActiveSessionId('');
+      activeSessionIdRef.current = '';
       setStatus({ type: 'idle', text: '会话已停止' });
-    } catch (error) {
+      },
+      (error) => {
       setStatus({
         type: 'error',
         text: error instanceof Error ? error.message : '停止字幕失败'
       });
-    }
+      }
+    );
   }
 
-  async function jumpToCaption(caption: CaptionRow): Promise<void> {
-    if (caption.type !== 'caption.final' || !tabIdRef.current) {
+  function jumpToCaption(caption: CaptionRow): void {
+    if (
+      caption.type !== 'caption.final'
+      || !tabIdRef.current
+      || jumpInProgressRef.current
+    ) {
       return;
     }
-    try {
-      const targetSeconds = caption.videoStartMs / 1000;
-      lastSeekAtRef.current = Date.now();
-      updateOffset({
-        ...video,
-        hasVideo: true,
-        currentTime: targetSeconds,
-        paused: false
-      }, true);
-      setCaptions((previous) => previous.filter(
-        (item) => item.type === 'caption.final'
-      ));
-      await sendRequest({
-        type: 'panel.jump-to-time',
-        tabId: tabIdRef.current,
-        seconds: targetSeconds
-      });
-      setTimeout(() => {
-        void sendRequest<VideoState>({
-          type: 'panel.get-video-state',
-          tabId: tabIdRef.current
-        }).then((nextVideo) => {
-          lastVideoSequenceRef.current = nextVideo.sequence;
-          updateOffset(nextVideo);
-        }).catch((error) => {
-          reportError(error, '更新播放器状态失败');
-        });
-      }, 120);
-    } catch (error) {
+    jumpInProgressRef.current = true;
+    recognitionPausedRef.current = true;
+    let jumpedSuccessfully = false;
+    setStatus({
+      type: 'idle',
+      text: '正在收尾当前语音并跳转'
+    });
+    const targetSeconds = caption.videoStartMs / 1000;
+    setCaptions((previous) => previous.filter(
+      (item) => item.type === 'caption.final'
+    ));
+    void sendRequest<VideoState>({
+      type: 'panel.jump-to-time',
+      tabId: tabIdRef.current,
+      seconds: targetSeconds
+    }).then((nextVideo) => {
+      lastVideoSequenceRef.current = nextVideo.sequence;
+      updateOffset(nextVideo, true);
+      jumpedSuccessfully = true;
+    }).catch((error) => {
       setStatus({
         type: 'error',
         text: error instanceof Error ? error.message : '跳转失败'
       });
-    }
+    }).then(() => {
+      jumpInProgressRef.current = false;
+      syncRecognitionGate(videoStateRef.current.currentTime * 1000);
+      if (
+        jumpedSuccessfully
+        && runningRef.current
+        && recognitionPausedRef.current
+      ) {
+        setStatus({
+          type: 'idle',
+          text: '正在回放已生成字幕区间，识别已暂停'
+        });
+      }
+    });
   }
 
   const finalCount = captions.filter((item) => item.type === 'caption.final').length;

@@ -168,6 +168,7 @@ docs/automatic-audio-translation-subtitles.md
 | 模型标点优先分句 | 尽量由 CT-Punc 决定语义边界，宽度只做无边界兜底 |
 | 预览组整体替换 | 同一语音段只保留最新预览组，避免新旧预览并存 |
 | `recognitionEpoch` 隔离 | 暂停、恢复和跳转后拒绝旧 ASR、标点和分句结果 |
+| 跳转收尾屏障 | 点击历史终稿先收尾 VAD/ASR 并排空后处理，再跳转和重置时间轴 |
 | `videoId` 和 `sequence` | 防止多视频页面和页面状态乱序污染当前视频 |
 | Background 会话串行队列 | 避免快速启动、停止、关闭和错误清理互相竞态 |
 | 正式构建压缩且无 sourcemap | 降低发布产物体积，避免把调试源码映射打进 `dist` |

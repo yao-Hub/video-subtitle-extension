@@ -18,7 +18,9 @@
     "test:gate": "node --experimental-strip-types --test tests/recognition-gate.test.mjs",
     "test:segmenter": "node --experimental-strip-types --test tests/sentence-segmenter.test.mjs",
     "test:punctuation": "node --experimental-strip-types --test tests/punctuation-engine.test.mjs",
-    "verify": "npm run typecheck && npm run test:caption && npm run test:vad && npm run test:gate && npm run test:segmenter && npm run test:punctuation && npm run build"
+    "test:audio": "node --experimental-strip-types --test tests/audio-capture-processor.test.mjs",
+    "test:page": "node --experimental-strip-types --test tests/page-bridge.test.mjs",
+    "verify": "npm run typecheck && npm run test:caption && npm run test:vad && npm run test:gate && npm run test:segmenter && npm run test:punctuation && npm run test:audio && npm run test:page && npm run build"
   }
 }
 

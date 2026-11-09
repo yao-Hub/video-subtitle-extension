@@ -25,19 +25,16 @@ const server = createServer(async (request, response) => {
     return;
   }
 
-  try {
-    const fileStat = await stat(filePath);
-    if (!fileStat.isFile()) {
-      throw new Error('Not a file');
-    }
-    response.writeHead(200, {
-      'Content-Type': contentTypes.get(path.extname(filePath)) || 'application/octet-stream',
-      'Cache-Control': 'no-store'
-    });
-    createReadStream(filePath).pipe(response);
-  } catch {
+  const fileStat = await stat(filePath).catch(() => null);
+  if (!fileStat?.isFile()) {
     response.writeHead(404).end('Not found');
+    return;
   }
+  response.writeHead(200, {
+    'Content-Type': contentTypes.get(path.extname(filePath)) || 'application/octet-stream',
+    'Cache-Control': 'no-store'
+  });
+  createReadStream(filePath).pipe(response);
 });
 
 server.listen(port, '127.0.0.1', () => {

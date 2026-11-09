@@ -79,6 +79,7 @@ export interface RawAsrCaptionEvent {
 export type AsrWorkerEvent =
   | SessionEvent
   | RawAsrCaptionEvent
+  | { type: 'asr.flushed' }
   | { type: 'worker.ready' }
   | { type: 'worker.error'; error: string };
 
@@ -123,6 +124,7 @@ export type SegmentationWorkerEvent =
 export type VadWorkerRequest =
   | { type: 'vad.start'; sessionId: string }
   | { type: 'audio.frame'; samples: ArrayBuffer }
+  | { type: 'vad.flush' }
   | { type: 'vad.seek' }
   | { type: 'vad.stop' };
 
@@ -137,6 +139,7 @@ export type VadWorkerEvent =
       endUs: number;
     }
   | { type: 'vad.speech-end'; sessionId: string; endUs: number }
+  | { type: 'vad.flushed'; sessionId: string }
   | { type: 'vad.stopped'; sessionId: string }
   | { type: 'vad.error'; error: string };
 
@@ -196,8 +199,7 @@ export type OffscreenRequest =
     }
   | { type: 'capture.stop' }
   | { type: 'capture.pause' }
-  | { type: 'capture.resume' }
-  | { type: 'capture.seek' };
+  | { type: 'capture.resume' };
 
 export interface BackgroundRequestMessage {
   target: 'background';

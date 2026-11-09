@@ -66,15 +66,13 @@ async function sendPageRequest<T>(
     }
     return response;
   };
-  try {
-    return await send();
-  } catch {
+  return send().catch(async () => {
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ['page-bridge.js']
     });
     return await send();
-  }
+  });
 }
 
 async function getVideoState(tabId: number): Promise<VideoState> {
@@ -222,31 +220,31 @@ async function openPanel(sourceTabId: number): Promise<void> {
 
   for (const window of panelWindows) {
     if (window.id !== primaryWindow?.id) {
-      try {
-        await chrome.windows.remove(window.id as number);
-      } catch {
-        // A stale panel window can already be closing.
-      }
+      await chrome.windows.remove(window.id as number).catch(() => undefined);
     }
   }
 
   if (primaryWindow?.id !== undefined) {
     const windowId = primaryWindow.id;
     await setPanelWindowId(windowId);
-    try {
-      await chrome.windows.update(windowId, { focused: true });
-      if (runtimeState.running) {
-        return;
-      }
-      const tabs = await chrome.tabs.query({ windowId });
-      const panelTabId = tabs[0]?.id;
-      if (panelTabId) {
-        await chrome.tabs.update(panelTabId, { url: panelUrl });
-      }
+    const reusedWindow = await chrome.windows.update(windowId, { focused: true })
+      .then(async () => {
+        if (runtimeState.running) {
+          return;
+        }
+        const tabs = await chrome.tabs.query({ windowId });
+        const panelTabId = tabs[0]?.id;
+        if (panelTabId) {
+          await chrome.tabs.update(panelTabId, { url: panelUrl });
+        }
+      }).then(
+        () => true,
+        () => false
+      );
+    if (reusedWindow) {
       return;
-    } catch {
-      await setPanelWindowId(null);
     }
+    await setPanelWindowId(null);
   }
 
   const createdWindow = await chrome.windows.create({
@@ -275,20 +273,40 @@ async function handleRequest(
     case 'panel.get-video-state':
       return success(await getVideoState(request.tabId));
     case 'panel.jump-to-time': {
-      const response = await sendPageRequest<RuntimeResponse>(
-        request.tabId,
-        {
-          type: 'page.jump-to-time',
-          seconds: request.seconds
+      let recognitionPaused = false;
+      const jump = async (): Promise<RuntimeResponse> => {
+        if (runtimeState.running) {
+          const pauseResponse = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            request: { type: 'capture.pause' }
+          } satisfies OffscreenRequestMessage) as RuntimeResponse;
+          if (!pauseResponse?.ok) {
+            throw new Error(pauseResponse?.error || '暂停识别失败');
+          }
+          recognitionPaused = true;
         }
-      );
-      if (response.ok && runtimeState.running) {
-        await chrome.runtime.sendMessage({
-          target: 'offscreen',
-          request: { type: 'capture.seek' }
-        } satisfies OffscreenRequestMessage);
-      }
-      return response;
+
+        const response = await sendPageRequest<RuntimeResponse>(
+          request.tabId,
+          {
+            type: 'page.jump-to-time',
+            seconds: request.seconds
+          }
+        );
+        if (!response.ok) {
+          throw new Error(response.error || '视频跳转失败');
+        }
+        return success(await getVideoState(request.tabId));
+      };
+      return jump().catch(async (error) => {
+        if (recognitionPaused && runtimeState.running) {
+          await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            request: { type: 'capture.resume' }
+          } satisfies OffscreenRequestMessage).catch(() => undefined);
+        }
+        throw error;
+      });
     }
     case 'panel.pause-recognition':
     case 'panel.resume-recognition':

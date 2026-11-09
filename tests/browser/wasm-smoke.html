@@ -9,6 +9,7 @@
     <script>
       const output = document.getElementById('output');
       const lines = [];
+      const testRecognitionEpoch = 1;
       let finalText = '';
 
       function append(text) {
@@ -131,6 +132,11 @@
           return;
         }
         if (message.type === 'caption.final') {
+          if (message.recognitionEpoch !== testRecognitionEpoch) {
+            append('caption.final epoch mismatch');
+            document.body.dataset.result = 'error';
+            return;
+          }
           finalText = message.text;
           append(`final: ${message.text}`);
           return;
@@ -166,6 +172,7 @@
         if (message.type === 'vad.speech-start') {
           asrWorker.postMessage({
             type: 'asr.speech-start',
+          recognitionEpoch: testRecognitionEpoch,
             startUs: message.startUs
           });
           return;

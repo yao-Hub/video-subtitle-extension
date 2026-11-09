@@ -43,6 +43,7 @@
 - [第一版实现状态说明](docs/v1-implementation-status.md)
 - [当前运行架构与执行流程](docs/current-runtime-architecture.md)
 - [第二版开发会话交接](docs/v2-session-handoff.md)
+- [视频语言识别与原文转写设计](docs/source-language-identification-design.md)
 
 ## 架构
 
@@ -168,10 +169,13 @@ D:\project\video-subtitle-extension\dist
 
 ```powershell
 npm run typecheck
+npm run test:caption
 npm run test:vad
 npm run test:gate
 npm run test:punctuation
 npm run test:segmenter
+npm run test:audio
+npm run test:page
 npm run build
 ```
 

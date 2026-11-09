@@ -53,22 +53,36 @@ function createFinals(event: PunctuatedCaptionEvent): FinalCaptionEvent[] {
 postEvent({ type: 'segmentation.ready' });
 self.onmessage = (event: MessageEvent<SegmentationWorkerRequest>) => {
   const request = event.data;
-  try {
+  if (request.type === 'segmentation.punctuated') {
+    console.log('[字幕分句输入]', {
+      kind: request.event.kind,
+      recognitionEpoch: request.event.recognitionEpoch,
+      segmentId: request.event.segmentId,
+      audioStartUs: request.event.audioStartUs,
+      audioEndUs: request.event.audioEndUs,
+      text: request.event.text
+    });
+  }
+  void Promise.resolve().then(() => {
     if (request.type === 'segmentation.flush') {
       postEvent({ type: 'segmentation.drained' });
       return;
     }
     if (request.event.kind === 'preview') {
-      postEvent(createPreview(request.event));
+      const preview = createPreview(request.event);
+      console.log('[字幕分句输出]', preview);
+      postEvent(preview);
       return;
     }
-    for (const finalEvent of createFinals(request.event)) {
+    const finals = createFinals(request.event);
+    console.log('[字幕分句输出]', finals);
+    for (const finalEvent of finals) {
       postEvent(finalEvent);
     }
-  } catch (error) {
+  }).catch((error) => {
     postEvent({
       type: 'segmentation.error',
       error: error instanceof Error ? error.message : '字幕分句失败'
     });
-  }
+  });
 };

@@ -70,3 +70,15 @@ test('prefers an early model boundary over the width fallback', () => {
   );
   assert.equal(parts[0]?.text, '好的，');
 });
+
+test('preserves every character from mixed Chinese and ASCII text', () => {
+  const text = (
+    'AI开发手机软件的时候可以直接触摸测试你的这个APP'
+    + '这还挺好的但别的应用场景。'
+  );
+  const parts = splitChineseCaption(text, 0, 9_000_000);
+
+  assert.equal(parts.map((part) => part.text).join(''), text);
+  assert.equal(parts[0]?.audioStartUs, 0);
+  assert.equal(parts.at(-1)?.audioEndUs, 9_000_000);
+});

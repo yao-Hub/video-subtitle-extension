@@ -26,8 +26,14 @@ interface ActiveCapture {
   workletNode: AudioWorkletNode;
   monitorGain: GainNode;
   analysisGain: GainNode;
+  inputPaused: boolean;
+  flushingCaptions: boolean;
   vadStopWaiter: (() => void) | null;
   stopWaiter: (() => void) | null;
+  vadFlushWaiter: (() => void) | null;
+  asrFlushWaiter: (() => void) | null;
+  punctuationDrainWaiter: (() => void) | null;
+  segmentationDrainWaiter: (() => void) | null;
   recognitionPaused: boolean;
   recognitionEpoch: number;
 }
@@ -37,6 +43,7 @@ let pendingStoppedEvent:
   Extract<AsrWorkerEvent, { type: 'session.stopped' }> | null = null;
 let deliverySequence = 0;
 let deliveryQueue = Promise.resolve();
+let captureControlQueue = Promise.resolve();
 
 function success<T = undefined>(data?: T): RuntimeResponse<T> {
   return { ok: true, data };
@@ -56,14 +63,47 @@ function notifyInferenceEvent(event: InferenceEvent): Promise<void> {
     type: 'inference.event',
     event: sequencedEvent
   };
-  deliveryQueue = deliveryQueue.then(async () => {
-    try {
-      await chrome.runtime.sendMessage(message);
-    } catch {
-      // The service worker may be restarting; the active worker still owns the session.
-    }
-  });
+  deliveryQueue = deliveryQueue
+    .then(() => chrome.runtime.sendMessage(message))
+    .then(
+      () => undefined,
+      () => undefined
+    );
   return deliveryQueue;
+}
+
+function waitForFlushSignal(
+  setWaiter: (waiter: (() => void) | null) => void,
+  trigger: () => void,
+  timeoutMs = 2_500
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      setWaiter(null);
+      resolve();
+    }, timeoutMs);
+    setWaiter(() => {
+      window.clearTimeout(timeout);
+      setWaiter(null);
+      resolve();
+    });
+    Promise.resolve().then(trigger).catch((error) => {
+      window.clearTimeout(timeout);
+      setWaiter(null);
+      reject(error);
+    });
+  });
+}
+
+function queueCaptureControl<T>(
+  operation: () => Promise<T>
+): Promise<T> {
+  const result = captureControlQueue.then(operation, operation);
+  captureControlQueue = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
 }
 
 function forwardRawCaption(event: RawAsrCaptionEvent): void {
@@ -160,6 +200,10 @@ function createPunctuationWorker(): Promise<Worker> {
           !capture
           || capture.punctuationWorker !== worker
           || capture.recognitionPaused
+          || (
+            capture.flushingCaptions
+            && message.event.kind === 'preview'
+          )
           || message.event.recognitionEpoch !== capture.recognitionEpoch
         ) {
           return;
@@ -179,6 +223,10 @@ function createPunctuationWorker(): Promise<Worker> {
       if (message.type === 'punctuation.drained') {
         const capture = activeCapture;
         if (!capture || capture.punctuationWorker !== worker) {
+          return;
+        }
+        capture.punctuationDrainWaiter?.();
+        if (!pendingStoppedEvent) {
           return;
         }
         const segmentationWorker = capture.segmentationWorker;
@@ -253,6 +301,10 @@ function createSegmentationWorker(): Promise<Worker> {
           !capture
           || capture.segmentationWorker !== worker
           || capture.recognitionPaused
+          || (
+            capture.flushingCaptions
+            && message.type === 'caption.preview'
+          )
           || message.recognitionEpoch !== capture.recognitionEpoch
         ) {
           return;
@@ -262,9 +314,11 @@ function createSegmentationWorker(): Promise<Worker> {
       }
 
       if (message.type === 'segmentation.drained') {
-        if (activeCapture?.segmentationWorker !== worker) {
+        const capture = activeCapture;
+        if (!capture || capture.segmentationWorker !== worker) {
           return;
         }
+        capture.segmentationDrainWaiter?.();
         void completeStoppedSession();
         return;
       }
@@ -326,6 +380,13 @@ function createVadWorker(sessionId: string): Promise<Worker> {
         ready = true;
         window.clearTimeout(timeout);
         resolve(worker);
+        return;
+      }
+
+      if (message.type === 'vad.flushed') {
+        if (activeCapture?.vadWorker === worker) {
+          activeCapture.vadFlushWaiter?.();
+        }
         return;
       }
 
@@ -462,6 +523,10 @@ function createAsrWorker(sessionId: string): Promise<Worker> {
           !capture
           || capture.asrWorker !== worker
           || capture.recognitionPaused
+          || (
+            capture.flushingCaptions
+            && message.kind === 'preview'
+          )
           || message.recognitionEpoch !== capture.recognitionEpoch
         ) {
           return;
@@ -474,6 +539,13 @@ function createAsrWorker(sessionId: string): Promise<Worker> {
           } satisfies PunctuationWorkerRequest);
         } else {
           forwardRawCaption(message);
+        }
+        return;
+      }
+
+      if (message?.type === 'asr.flushed') {
+        if (activeCapture?.asrWorker === worker) {
+          activeCapture.asrFlushWaiter?.();
         }
         return;
       }
@@ -534,13 +606,10 @@ async function startCapture(
 
   const sessionId = `cs_${Date.now().toString(36)}_${crypto.randomUUID()}`;
   const vadWorker = await createVadWorker(sessionId);
-  let asrWorker: Worker;
-  try {
-    asrWorker = await createAsrWorker(sessionId);
-  } catch (error) {
+  const asrWorker = await createAsrWorker(sessionId).catch((error) => {
     vadWorker.terminate();
-    throw error;
-  }
+    return Promise.reject(error);
+  });
   const punctuationWorkerPromise = createPunctuationWorker().catch((error) => {
     console.error('Punctuation worker unavailable; using raw captions', error);
     return null;
@@ -552,7 +621,7 @@ async function startCapture(
 
   let mediaStream: MediaStream | null = null;
   let audioContext: AudioContext | null = null;
-  try {
+  return (async () => {
     mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         mandatory: {
@@ -598,8 +667,14 @@ async function startCapture(
       workletNode,
       monitorGain,
       analysisGain,
+      inputPaused: false,
+      flushingCaptions: false,
       vadStopWaiter: null,
       stopWaiter: null,
+      vadFlushWaiter: null,
+      asrFlushWaiter: null,
+      punctuationDrainWaiter: null,
+      segmentationDrainWaiter: null,
       recognitionPaused: false,
       recognitionEpoch: 1
     };
@@ -652,7 +727,7 @@ async function startCapture(
       if (activeCapture !== capture) {
         return;
       }
-      if (capture.recognitionPaused) {
+      if (capture.inputPaused) {
         return;
       }
       const pcm = event.data;
@@ -664,7 +739,7 @@ async function startCapture(
 
     await audioContext.resume();
     return success({ startedAtEpochMs: Date.now() });
-  } catch (error) {
+  })().catch(async (error) => {
     activeCapture = null;
     vadWorker.terminate();
     asrWorker.terminate();
@@ -677,7 +752,7 @@ async function startCapture(
       await audioContext.close();
     }
     throw error;
-  }
+  });
 }
 
 async function cleanupCapture(): Promise<void> {
@@ -698,6 +773,10 @@ async function cleanupCapture(): Promise<void> {
     await capture.audioContext.close();
   }
   capture.vadStopWaiter?.();
+  capture.vadFlushWaiter?.();
+  capture.asrFlushWaiter?.();
+  capture.punctuationDrainWaiter?.();
+  capture.segmentationDrainWaiter?.();
   capture.vadWorker.terminate();
   capture.asrWorker.terminate();
   capture.punctuationWorker?.terminate();
@@ -735,6 +814,59 @@ async function stopCapture(): Promise<void> {
   await cleanupCapture();
 }
 
+async function pauseAndFlushCapture(): Promise<void> {
+  const capture = activeCapture;
+  if (!capture) {
+    return;
+  }
+
+  capture.inputPaused = true;
+  capture.flushingCaptions = true;
+  await waitForFlushSignal(
+    (waiter) => { capture.vadFlushWaiter = waiter; },
+    () => capture.vadWorker.postMessage({ type: 'vad.flush' })
+  );
+  if (activeCapture !== capture) {
+    return;
+  }
+
+  await waitForFlushSignal(
+    (waiter) => { capture.asrFlushWaiter = waiter; },
+    () => capture.asrWorker.postMessage({ type: 'asr.flush' })
+  );
+  if (activeCapture !== capture) {
+    return;
+  }
+
+  if (capture.punctuationWorker) {
+    await waitForFlushSignal(
+      (waiter) => { capture.punctuationDrainWaiter = waiter; },
+      () => capture.punctuationWorker?.postMessage({ type: 'punctuation.flush' })
+    );
+    if (activeCapture !== capture) {
+      return;
+    }
+  }
+
+  if (capture.segmentationWorker) {
+    await waitForFlushSignal(
+      (waiter) => { capture.segmentationDrainWaiter = waiter; },
+      () => capture.segmentationWorker?.postMessage({ type: 'segmentation.flush' })
+    );
+    if (activeCapture !== capture) {
+      return;
+    }
+  }
+
+  await deliveryQueue;
+  if (activeCapture !== capture) {
+    return;
+  }
+  capture.flushingCaptions = false;
+  capture.recognitionPaused = true;
+  await resetRecognition(capture);
+}
+
 async function resetRecognition(capture: ActiveCapture): Promise<void> {
   capture.recognitionEpoch += 1;
   capture.vadWorker.postMessage({ type: 'vad.seek' });
@@ -754,32 +886,31 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const request = message.request as OffscreenRequest;
   let operation: Promise<RuntimeResponse>;
   if (request.type === 'capture.start') {
-    operation = startCapture(request.streamId);
+    operation = queueCaptureControl(() => startCapture(request.streamId));
   } else if (request.type === 'capture.stop') {
-    operation = stopCapture().then(() => success());
+    operation = queueCaptureControl(
+      () => stopCapture().then(() => success())
+    );
   } else if (request.type === 'capture.pause') {
-    const capture = activeCapture;
-    operation = (async () => {
-      if (capture) {
-        capture.recognitionPaused = true;
-        await resetRecognition(capture);
-      }
-      return success();
-    })();
+    operation = queueCaptureControl(
+      () => pauseAndFlushCapture().then(() => success())
+    );
   } else if (request.type === 'capture.resume') {
-    const capture = activeCapture;
-    operation = (async () => {
+    operation = queueCaptureControl(async () => {
+      const capture = activeCapture;
       if (capture) {
+        capture.inputPaused = true;
+        capture.flushingCaptions = false;
         capture.recognitionPaused = false;
         await resetRecognition(capture);
+        if (activeCapture === capture) {
+          capture.inputPaused = false;
+        }
       }
       return success();
-    })();
+    });
   } else {
-    const capture = activeCapture;
-    operation = capture
-      ? resetRecognition(capture).then(() => success())
-      : Promise.resolve(success());
+    operation = Promise.resolve(success());
   }
   void operation
     .then(sendResponse)

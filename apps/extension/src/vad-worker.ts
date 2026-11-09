@@ -37,7 +37,7 @@ interface OrtRuntime {
 }
 
 interface VadTensorConstructor {
-  new (
+  new(
     type: 'int64',
     data: BigInt64Array,
     dims: number[]
@@ -79,6 +79,7 @@ let activeStartUs = 0;
 let lastVoiceUs = 0;
 let silenceUs = 0;
 let speechBlockStreak = 0;
+let speechFrameCount = 0;
 const recentBlocks: BufferedBlock[] = [];
 const adaptiveGate = new AdaptiveVadGate();
 let requestQueue = Promise.resolve();
@@ -101,6 +102,7 @@ function resetModelState(): void {
 }
 
 function resetStreamState(): void {
+  samplesProcessed = 0;
   inputBuffer = new Float32Array(0);
   recentBlocks.length = 0;
   isSpeaking = false;
@@ -108,6 +110,7 @@ function resetStreamState(): void {
   lastVoiceUs = 0;
   silenceUs = 0;
   speechBlockStreak = 0;
+  speechFrameCount = 0;
   adaptiveGate.reset();
   resetModelState();
 }
@@ -171,6 +174,7 @@ async function detectSpeech(samples: Float32Array): Promise<number> {
 
 function emitSpeechFrame(block: BufferedBlock): void {
   const samples = block.samples.slice();
+  speechFrameCount += 1;
   postEvent({
     type: 'vad.speech-frame',
     sessionId,
@@ -181,6 +185,12 @@ function emitSpeechFrame(block: BufferedBlock): void {
 }
 
 function endSpeech(): void {
+  console.log('[VAD 语音段结束]', {
+    sessionId,
+    startUs: activeStartUs,
+    endUs: lastVoiceUs,
+    frameCount: speechFrameCount
+  });
   postEvent({
     type: 'vad.speech-end',
     sessionId,
@@ -194,6 +204,27 @@ function endSpeech(): void {
   }
   isSpeaking = false;
   resetActiveSpeechState();
+}
+
+function flushSpeech(): void {
+  if (isSpeaking && inputBuffer.length) {
+    const startUs = Math.round(
+      samplesProcessed * 1_000_000 / SAMPLE_RATE
+    );
+    const endUs = startUs + Math.round(
+      inputBuffer.length * 1_000_000 / SAMPLE_RATE
+    );
+    emitSpeechFrame({
+      samples: inputBuffer,
+      startUs,
+      endUs
+    });
+    lastVoiceUs = Math.max(lastVoiceUs, endUs);
+    inputBuffer = new Float32Array(0);
+  }
+  if (isSpeaking) {
+    endSpeech();
+  }
 }
 
 function resetActiveSpeechState(): void {
@@ -232,6 +263,11 @@ async function processBlock(samples: Float32Array): Promise<void> {
       sessionId,
       startUs: activeStartUs
     });
+    console.log('[VAD 语音段开始]', {
+      sessionId,
+      startUs: activeStartUs
+    });
+    speechFrameCount = 0;
     for (const recentBlock of recentBlocks) {
       emitSpeechFrame(recentBlock);
     }
@@ -281,7 +317,6 @@ async function pushAudioFrame(
 async function handleRequest(request: VadWorkerRequest): Promise<void> {
   if (request.type === 'vad.start') {
     sessionId = request.sessionId;
-    samplesProcessed = 0;
     resetStreamState();
     return;
   }
@@ -296,20 +331,13 @@ async function handleRequest(request: VadWorkerRequest): Promise<void> {
     return;
   }
 
-  if (isSpeaking && inputBuffer.length) {
-    const startUs = Math.round(
-      samplesProcessed * 1_000_000 / SAMPLE_RATE
-    );
-    emitSpeechFrame({
-      samples: inputBuffer,
-      startUs,
-      endUs: startUs + VAD_BLOCK_US
-    });
-    inputBuffer = new Float32Array(0);
+  if (request.type === 'vad.flush') {
+    flushSpeech();
+    postEvent({ type: 'vad.flushed', sessionId });
+    return;
   }
-  if (isSpeaking) {
-    endSpeech();
-  }
+
+  flushSpeech();
   postEvent({ type: 'vad.stopped', sessionId });
   sessionId = '';
 }
