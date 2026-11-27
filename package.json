@@ -6,7 +6,8 @@
     "apps/extension"
   ],
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "husky": "^9.1.7"
   },
   "scripts": {
     "build": "npm run build --workspace @video-subtitle/extension",
@@ -20,7 +21,8 @@
     "test:punctuation": "node --experimental-strip-types --test tests/punctuation-engine.test.mjs",
     "test:audio": "node --experimental-strip-types --test tests/audio-capture-processor.test.mjs",
     "test:page": "node --experimental-strip-types --test tests/page-bridge.test.mjs",
-    "verify": "npm run typecheck && npm run test:caption && npm run test:vad && npm run test:gate && npm run test:segmenter && npm run test:punctuation && npm run test:audio && npm run test:page && npm run build"
+    "verify": "npm run typecheck && npm run test:caption && npm run test:vad && npm run test:gate && npm run test:segmenter && npm run test:punctuation && npm run test:audio && npm run test:page && npm run build",
+    "prepush": "npm run verify",
+    "prepare": "husky"
   }
 }
-
